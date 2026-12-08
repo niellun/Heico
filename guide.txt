@@ -1,0 +1,1755 @@
+================================================================================
+HEICO - DESIGN GUIDE
+llama.cpp load balancer with OpenAI and Anthropic APIs and KV-cache-aware routing
+================================================================================
+
+Version  : 1.3
+Date     : 2026-12-04
+Status   : Decisions taken by the owner are marked [DECIDED] (full list in
+           section 3). Ideas that still need the owner's approval are marked
+           [PROPOSAL]. Questions for later are in section 22.
+Related  : project.md documents what exists today (transport, handshake,
+           tests, coding rules). This guide is the target design and the
+           implementation plan. For the future, this guide wins. For code that
+           already exists, the code wins.
+
+Changes in 1.3 (first implementation step)
+  - Phase 1 starts with one llama: LlamaInstance (new step 1.1, done).
+    The old steps 1.1 (fake llama part 1) and 1.6 (prober) are part of it;
+    1.7 keeps only the instance key, handle and Draining.
+  - New decisions G-47 to G-51: one class per llama, no router mode, slots
+    read at any time, fake llama on HttpListener, probing via /v1/models and
+    /slots only.
+  - 10.3 dropped, 10.4 rewritten to the implemented states.
+
+Changes in 1.2 (plan review)
+  - Every step passes four review gates (1.3, G-44).
+  - Section 20 rewritten: phases kept layer by layer, split into 72 small
+    steps (plus 4 owner tasks in phase 0), each with its new files, edited
+    files, tests and dependencies.
+
+Changes in 1.1 (second review with the owner)
+  - 23 new decisions (G-21 to G-43).
+  - Verified llama.cpp cache behaviour from source (6.3): unified KV clears
+    idle slots into the RAM cache; a cached prompt is moved, not copied, when
+    used; the 25 % keep rule; default sizes. This removed "burst coalescing"
+    from the design (11.10).
+  - Flow control redesigned: per-client bounded buffers, slow clients
+    dropped, priority lanes and batched writes on the single agent connection
+    (13.3). No credit messages.
+  - Statistics and performance estimation per agent, per model and per slot
+    occupancy, including several instances sharing one GPU (11.6).
+  - No simulator and no trace files. Routing is checked with live statistics
+    and with deterministic tests against the fake llama-server.
+  - Instances are found with ps on every Unix, must run without an API key,
+    and are dedicated to Heico. No on-demand model loading.
+  - New: agent drain on SIGTERM, read-only JSON state endpoint, exact protocol
+    version match, grouped message numbers, OpenAI-shaped /v1/models.
+
+--------------------------------------------------------------------------------
+CONTENTS
+--------------------------------------------------------------------------------
+ 1. How to use this guide (instructions for the AI assistant)
+ 2. Vision, goals, non-goals
+ 3. Decision record
+ 4. Glossary
+ 5. System architecture
+ 6. Components and llama.cpp facts
+ 7. Request lifecycle, step by step
+ 8. Client API layer
+ 9. Model catalog and aliases
+10. Agent: discovery of llama-server instances
+11. Routing: statistics, cache estimation, cost, dispatch
+12. Queueing, admission, overload, priorities
+13. Tunnel protocol extensions
+14. Failure handling, drain, shutdown
+15. Performance targets
+16. Security
+17. Logging and the state endpoint
+18. Configuration
+19. Testing strategy
+20. Implementation plan
+21. Future work
+22. Open questions
+23. Risks
+24. References
+
+
+================================================================================
+1. HOW TO USE THIS GUIDE (INSTRUCTIONS FOR THE AI ASSISTANT)
+================================================================================
+
+1.1 Before any work
+  - Read project.md Part VIII (collaboration and coding rules) and this
+    guide. project.md Part VIII decides HOW code is written; this guide
+    decides WHAT is built.
+  - Find the phase in progress in section 20. Work only on that phase.
+  - Run git status and re-read every file before editing it. The owner edits
+    between turns.
+
+1.2 Collaboration rules (summary of project.md Part VIII)
+  - Do exactly what was asked. Never rename, reorder, rewrite or refactor code
+    the owner edited unless asked. Put objections in the reply as questions.
+  - When fixing a draft, keep its structure and names; change only what is
+    needed.
+  - Discuss before changing protocol, security or server Connection behaviour.
+  - Never touch Drafts/. Never commit unless asked. Never run the real apps;
+    tests are the verification. The owner runs manual end-to-end checks.
+  - No comments in new code. A one-line comment is allowed for a non-obvious
+    reason.
+  - One class per file, file-scoped namespaces, constructors first, private
+    fields last, catch (Exception e), log messages "what > detail".
+  - Config classes hold settings only. Derived objects are built where they
+    are used.
+  - New NuGet packages or projects need the owner's approval. Approved so far:
+    System.IO.Hashing (G-22).
+
+1.3 How to run a step (owner's workflow, G-44)
+  Work happens in the small steps of section 20, one at a time. Every step
+  passes four review gates. After each gate, stop and wait for the owner.
+    Gate 1 Describe   Design note: purpose, new classes with their public
+                      members, existing files that need changes (named, not
+                      detailed), planned tests, open questions. No code.
+    Gate 2 New code   Only new files. The build passes and existing tests
+                      still pass. Nothing is wired into existing classes.
+    Gate 3 Propose    Exact edits to existing classes, method by method, as
+                      snippets in the reply. Not applied.
+    Gate 4 Apply      Apply the approved edits and the review fixes, write
+                      the tests, build and run all tests until green, update
+                      the step status in section 20.
+  A step with no new files skips gate 2; a step with no edits to existing
+  classes skips gate 3. Say so when skipping.
+  Always run dotnet test with a time limit (a hang never ends on its own).
+  Every behaviour gets a test, including failure paths; every bug fix gets a
+  test that fails without the fix. New decisions go to section 3, new
+  questions to section 22.
+
+1.4 Definition of done for any step
+  - Builds without new warnings; all tests pass.
+  - No blocking calls on async paths, no unbounded buffers, every wait has a
+    timeout or a cancellation token.
+  - Logging follows section 17.
+  - Phase status updated in this guide.
+
+
+================================================================================
+2. VISION, GOALS, NON-GOALS
+================================================================================
+
+2.1 Vision
+  Heico turns a fleet of heterogeneous GPU machines running llama.cpp into one
+  inference endpoint that speaks the OpenAI and Anthropic APIs. Every request
+  goes to the instance where it is expected to finish fastest without hurting
+  the others. In practice that is usually the instance that already holds the
+  longest part of the prompt in its KV cache, unless that instance or its GPU
+  is too busy.
+
+2.2 Why KV-cache-aware routing matters
+  Prefill (processing prompt tokens) dominates time to first token for long
+  prompts. A 40k-token agentic coding conversation can take 15-40 s cold on
+  consumer GPUs, but under 1 s when only the newest turn must be processed.
+  Sending turn N+1 to the instance that served turn N is worth tens of
+  seconds; sending it elsewhere wastes GPU time on every machine involved.
+
+2.3 Goals (v1)
+  G1  OpenAI Chat Completions (/v1/chat/completions, /v1/models) first.
+  G2  Anthropic Messages (/v1/messages, /v1/messages/count_tokens) second,
+      good enough for Claude Code.
+  G3  Many machines, each with one or more llama-server instances, several
+      instances possibly sharing one GPU, each instance serving one model or
+      several (router mode).
+  G4  Routing from live statistics: measured tokens per second per agent,
+      model and slot occupancy, cache hit estimates, queue state. This is the
+      main problem of the project.
+  G5  A server-side queue with late binding: the target is chosen when a slot
+      is free, with fresh information.
+  G6  Production behaviour: bounded memory, timeouts everywhere, clean
+      cancellation, correct errors per dialect, no buffering of streams,
+      drain without dropping requests.
+  G7  v1 scale: 10-100 llama-server instances behind one Heico server.
+
+2.4 Non-goals for v1 (section 21)
+  Client API keys, OpenAI Responses API, embeddings and rerank, images,
+  Windows agents, automatic model placement, on-demand model loading, several
+  server replicas, metrics exporters, priority classes, response model name
+  rewriting.
+
+2.5 Workloads (all of them, mix unknown)
+  Agentic coding (huge shared prefix, incremental turns, parallel subagents,
+  compaction), chat (medium conversations with idle gaps), batch (high
+  volume, latency tolerant), RAG and long documents (large unique context).
+
+
+================================================================================
+3. DECISION RECORD
+================================================================================
+
+First review (2026-12-04)
+ G-01 The Heico server sits where API clients connect. An agent
+      (Heico.Client) runs on every GPU machine next to its llama-server
+      instances and reaches them by plain HTTP on localhost.
+ G-02 All inference traffic goes through the existing agent-initiated TLS
+      tunnel, extended with multiplexed streams.
+ G-03 v1 scale: 10-100 llama-server instances.
+ G-04 One server instance for now; keep the design open for replicas.
+ G-05 Model placement by demand comes later. For now the agent discovers
+      llama-server by listing processes periodically.
+ G-06 OpenAI Chat Completions first, then Anthropic Messages. Other APIs
+      later.
+ G-07 Pass-through with targeted fixes (8.6).
+ G-08 Server model catalog with aliases. The catalog is rebuilt from agent
+      reports; aliases come from appsettings.
+ G-09 KV routing: prefix-chain index plus feedback. No llama.cpp fork.
+ G-10 Overload: a server-side queue with late binding.
+ G-11 No client authentication in v1 (big future design).
+ G-12 All workloads. Priority lists (chat first, offline second) later.
+ G-13 Unix first; Windows later.
+ G-14 No storage; everything in memory; settings from appsettings.
+ G-15 Console logs only (plus the state endpoint, G-38).
+ G-16 Route efficiently by estimating everything; the biggest problem.
+ G-17 llama-server must have slots available (/slots on). --metrics may
+      become a requirement if needed.
+ G-18 Hardware is heterogeneous; track tokens per second.
+ G-19 Model identity by name or alias as llama-server reports it.
+ G-20 Text only in v1.
+
+Second review (2026-12-04)
+ G-21 Routing code lives in Heico.Server/Routing/ (no new project).
+ G-22 Chain hashing uses XxHash3 from System.IO.Hashing, seeded randomly per
+      process.
+ G-23 Discovery uses ps on every Unix (Linux and macOS), one code path.
+ G-24 llama-server instances must run without --api-key. Instances with a key
+      (or --api-key-file) are skipped with a Warning.
+ G-25 Message numbers in grouped ranges: 20-39 simple and raw stream
+      messages, 140-159 MessagePack messages.
+ G-26 Protocol version must match exactly (as today). Upgrades are done for
+      the server and all agents together.
+ G-27 Flow control: per-client bounded buffer; a client that falls too far
+      behind is dropped; the agent assembles request bodies before calling
+      llama; the sender uses priority lanes and batched writes. No credit
+      messages.
+ G-28 Exactly one TLS connection per agent. It must be fast.
+ G-29 The API listener speaks plain HTTP only, behind the operator's TLS
+      proxy.
+ G-30 Streaming requests that wait in the queue longer than a delay
+      (default 10 s) get early 200 headers and keep-alives.
+ G-31 The "model" field in responses stays as the backend sends it.
+      Rewriting is a future question.
+ G-32 Cache estimation: the age-based model of the guide (11.4).
+ G-33 Cache capacity of an instance is learned from feedback only. No GGUF
+      reading.
+ G-34 No simulator and no trace files. The server keeps statistics (tokens
+      per second per agent, model and slot occupancy) for performance
+      estimation, and computes a cache hit score from the cache information
+      the agent reports for every request.
+ G-35 llama-server will not load models on demand. Only loaded models are
+      routed to.
+ G-36 Instances are dedicated to Heico.
+ G-37 The agent drains on SIGTERM.
+ G-38 Fleet state is visible through a read-only JSON endpoint.
+ G-39 Tests use the in-process fake llama-server only.
+ G-40 GET /v1/models answers in the OpenAI shape only.
+ G-41 All limits are configurable in appsettings with defaults.
+ G-42 Several instances on one machine may share GPUs. Routing must account
+      for machine-level load.
+ G-43 Support recent llama.cpp builds with tolerant parsing.
+
+Plan review (2026-12-04)
+ G-44 Every step goes through four review gates: describe, new code,
+      proposal for existing classes, apply with fixes and tests (1.3).
+ G-45 Build order is layer by layer (phases 1-8 in section 20).
+ G-46 One step = one reviewable change: one purpose, usually 1-3 new classes,
+      wiring in at most one or two existing files.
+
+Step 1.1 review (2026-12-04)
+ G-47 One LlamaInstance per llama-server: it owns the HTTP connection to
+      it, polls it, keeps its model and slot information, reports
+      "loaded" and "gone", and sends the requests to it (step 1.1a).
+ G-48 No llama-server router mode (--models-dir/--models-preset).
+ G-49 /slots is read on every poll, whatever the instance's sleep state.
+ G-50 The test fake llama-server runs on HttpListener (no ASP.NET Core in
+      the test project).
+ G-51 Probing uses GET /v1/models and GET /slots only. /health adds nothing
+      (/v1/models answers 503 while loading and 401 with an API key) and
+      /props is large (chat template) and not needed.
+
+
+================================================================================
+4. GLOSSARY
+================================================================================
+
+ Server        Heico.Server: API, catalog, statistics, router, queue.
+ Agent         Heico.Client on a GPU machine: discovery, proxy, reports.
+ Machine       One host with one agent. Identified by its machine id.
+ Instance      One llama-server process (one localhost endpoint). Identity:
+               (machine id, pid, port, process start time).
+ Router mode   An instance started without -m that serves several models.
+ Model         The name llama-server reports (/v1/models id or --alias).
+ Alias         A public name that resolves to a model.
+ Target        (instance, model): what a request is dispatched to. Has its
+               own slots.
+ Slot          A llama-server sequence; runs one request at a time (-np N).
+ Occupancy     Number of busy slots: on the target (k) and on the whole
+               machine (K).
+ Prefill       Processing prompt tokens not taken from cache.
+ Decode        Generating output tokens.
+ Chain         The ordered blocks of a prompt; each block has a chain hash
+               covering everything before it.
+ Node          One chain hash with its estimated token count and residency.
+ Residency     The estimate that a node is still cached on a target.
+ Cache hit     Prompt tokens taken from cache (llama's cache_n).
+ Late binding  Choosing the target when a slot is free, not on arrival.
+ TTFT          Time to first token.
+ TPS           Tokens per second (prefill TPS and decode TPS differ).
+
+
+================================================================================
+5. SYSTEM ARCHITECTURE
+================================================================================
+
+5.1 Context
+
+  API clients        HTTP (behind      Heico.Server                      GPU machine (x N)
+  OpenAI SDK,        operator's TLS    +---------------------+  one TLS   +----------------------+
+  Anthropic SDK, ---- proxy) ------->  | API (Kestrel, HTTP) |  connection| Heico.Client (agent) |
+  Claude Code,                         | Catalog             | <========> |  discovery (ps)      |
+  apps          <--- SSE / JSON -----  | Statistics          |  dialed by |  prober              |
+                                       | Router + queue      |  the agent |  proxy ---HTTP--->   |--> llama-server :p1 (GPU 0)
+                                       | Stream multiplexer  |            |  stats extractor     |--> llama-server :p2 (GPU 0, shared)
+                                       | State endpoint      |            +----------------------+--> llama-server :p3 (router: B, C)
+                                       +---------------------+
+
+5.2 Principles
+  P1  The server is the only client of every instance (G-36). Its own
+      in-flight count is the exact load; the agent checks it with /slots.
+  P2  Routing decisions are central, on the server, from in-memory state fed
+      by agent reports and by the outcome of every request.
+  P3  Bytes are not interpreted unless needed. The server parses request
+      bodies once (routing, model mapping). Responses are relayed byte for
+      byte. Only the agent reads the final event of a response for stats.
+  P4  Every queue and buffer is bounded; every wait has a deadline.
+  P5  Measure, do not configure: speeds, token ratios, cache capacity and
+      output lengths are learned online from statistics, with defaults as
+      priors.
+
+5.3 Code layout (G-21)
+  Heico.Core     protocol, messages, config base, logging, common.
+  Heico.Server   Api/ (Kestrel endpoints, dialects), Catalog/, Routing/
+                 (chain hashing, prefix index, statistics, cost, dispatcher),
+                 Tunnel/ (streams, buffers), Router/ (existing AgentServer,
+                 Connection), State/ (JSON state endpoint).
+  Heico.Client   Discovery/, Proxy/, Router/ (existing Agent, Connection).
+  Heico.Tests    xUnit, including the fake llama-server (19.2).
+  Routing code is written as plain classes with an injected clock and no IO,
+  so it is unit-testable without sockets.
+
+
+================================================================================
+6. COMPONENTS AND LLAMA.CPP FACTS
+================================================================================
+
+6.1 Server components
+  Api           Kestrel endpoints; body read with a size limit; one parse with
+                Utf8JsonReader into a RequestEnvelope (8.2); relays responses;
+                detects client disconnect (RequestAborted).
+  Catalog       Models, targets and aliases. Immutable snapshot rebuilt on each
+                agent report and swapped atomically, so readers never lock.
+  AgentRegistry The existing active table of agents plus their instances.
+  Statistics    Per-target and per-machine performance tables and cache hit
+                scores (11.6).
+  PrefixIndex   Chain hashes to nodes with residency per target (11.4).
+  Dispatcher    Per-model queues, cost evaluation, late binding (11.7, 12).
+  StreamMux     Stream ids, per-stream buffers, writers, cancellation (13).
+  StateEndpoint Read-only JSON view of everything above (17.2).
+
+6.2 Agent components
+  Discovery     ps every few seconds, finds llama-server processes, parses
+                arguments (10).
+  Prober        /health, /props, /v1/models, /slots; instance state machine;
+                reports changes and load samples.
+  Proxy         One HTTP request per stream to the instance on localhost;
+                relays the response; aborts on Cancel.
+  Stats         Reads usage and timings from the final response event and
+                measures its own time to first byte and total time; sends
+                ResponseStats (the cache information for the request, G-34).
+  Drain         On SIGTERM reports Draining, waits for running streams,
+                then exits (14.3).
+
+6.3 llama.cpp facts the design relies on (verified in source, see 24.1)
+  Slots and KV mode
+    - -np N gives N slots. The default is auto: 4 slots with unified KV
+      (one KV pool shared by all slots).
+    - Per-slot context: /slots and /props report n_ctx per slot.
+  Slot choice for a new request
+    - id_slot in the request pins a slot (a busy slot defers the request).
+    - Otherwise, among IDLE slots only, the one whose cached tokens share the
+      longest prefix with the new prompt, if that prefix is above
+      --slot-prompt-similarity (default 0.10) of the new prompt. Otherwise
+      the least recently used idle slot.
+  RAM prompt cache (--cache-ram, default 8192 MiB, oldest-first eviction)
+    - With unified KV (the default), when a new task starts, every idle slot
+      is saved to the RAM cache and cleared from VRAM. So almost all
+      reusable cache lives in RAM; VRAM holds only running requests.
+    - Without unified KV, idle slots keep their KV in VRAM and a copy is
+      published to the RAM cache.
+    - When a slot is chosen, llama loads the best matching saved prompt from
+      RAM into it. Loading MOVES the entry out of the RAM cache. While the
+      request runs, that prefix is in exactly one place: its slot.
+    - A saved prompt is only used if the shared prefix is at least 25 % of
+      the saved prompt's length (a short shared system prompt inside a very
+      long saved conversation is not reused).
+    - Saved prompts that are a prefix of a newer saved prompt are removed
+      (deduplication). When the request ends, its slot (prompt plus
+      generated output) is saved back at the next task.
+    - 8 GiB holds roughly 60-90k tokens for typical 8-30B models (about
+      0.1 MB of KV per token), about one long coding conversation per
+      instance. Operators should raise --cache-ram where RAM allows (10.6).
+  Consequences for routing
+    - Two concurrent requests that share a prefix on the same instance
+      cannot both use the cached copy: the second one prefills from scratch
+      (unless another saved prompt also holds the prefix).
+    - Parallel requests with a common prefix inside one request (n > 1) do
+      share it inside llama (child tasks copy the parent's KV).
+  Per-request feedback
+    - Each final response has "timings": cache_n (prompt tokens from cache),
+      prompt_n (tokens prefilled), prompt_ms, predicted_n, predicted_ms.
+      Usage also reports cached tokens (OpenAI
+      prompt_tokens_details.cached_tokens, Anthropic cache_read_input_tokens).
+  Other behaviour
+    - Requests beyond free slots are queued inside llama (deferred).
+    - A client disconnect aborts generation and frees the slot, except with
+      the X-Conversation-Id header (the agent strips it).
+    - Errors come in the OpenAI shape {"error":{"code","message","type"}},
+      also on /v1/messages.
+    - Streams: SSE; keep-alive ":\n\n" every 30 s while silent; chat ends with
+      "data: [DONE]"; an error before the first token is a normal HTTP error,
+      later it is an in-stream error event.
+    - Until the model is loaded every endpoint answers 503 "Loading model".
+    - Router mode: /props, /slots and /metrics need ?model=<name>.
+    - The default port of the studied build is 9931 (older builds 8080).
+
+
+================================================================================
+7. REQUEST LIFECYCLE, STEP BY STEP
+================================================================================
+
+  1  Client sends POST /v1/chat/completions (or /v1/messages).
+  2  Api reads the body (limit Api:MaxBodyBytes) and parses the
+     RequestEnvelope: dialect, model, stream flag, max tokens, n, session
+     hints, chain hashes (computed during the same pass).
+  3  Catalog resolves the model (alias or real name). Unknown -> 404.
+  4  Admission: estimated prompt tokens + requested output must fit the
+     largest per-slot context of the model's targets; otherwise 400
+     context-length error. Images -> 400 (G-20).
+  5  The request joins its model queue with a deadline (Queue:MaxWait).
+  6  Dispatcher: on every wake-up (request arrived, slot freed, target
+     changed, reservation expired) compute the cost of each eligible target
+     and dispatch, reserve or keep waiting (11.7).
+  7  If a streaming request has waited longer than Api:EarlyHeadersAfter, the
+     server commits 200 + text/event-stream and sends keep-alives until
+     dispatch (G-30).
+  8  Dispatch: allocate a stream id on the target's agent connection; send
+     RequestHead, RequestBody chunks and RequestEnd. Count the slot busy and
+     mark the chain resident on the target (tentative).
+  9  Agent: assemble the body, call the instance on localhost, send
+     ResponseHead, then relay the response as ResponseBody frames as bytes
+     arrive.
+ 10  Server: the agent connection's reader puts each frame into the stream's
+     bounded buffer, never waiting on the client. The stream's writer task
+     writes to Kestrel and flushes. A buffer that overflows means the client
+     is too slow: cancel the stream and close that client.
+ 11  Agent: at the end, send ResponseStats (timings, usage, own time to first
+     byte and total time), then ResponseEnd.
+ 12  Server: free the slot, update statistics and the prefix index, wake the
+     dispatcher, log one Debug line for the request.
+ 13  Client disconnect at any time: Cancel to the agent, the agent aborts the
+     HTTP request, llama stops, the agent confirms with ResponseEnd or
+     StreamError, the slot is freed.
+
+
+================================================================================
+8. CLIENT API LAYER
+================================================================================
+
+8.1 Endpoints in v1
+  Phase 4 (OpenAI):
+    POST /v1/chat/completions     streaming and non-streaming
+    GET  /v1/models               OpenAI shape only (G-40)
+    GET  /health                  200 while the server runs
+  Phase 5 (Anthropic):
+    POST /v1/messages             streaming and non-streaming (also
+                                  ?beta=true, as Claude Code sends)
+    POST /v1/messages/count_tokens
+    HEAD /api/hello               Claude Code warm-up probe: 200
+  Anything else: 404 in the dialect's error shape.
+
+8.2 RequestEnvelope (parsed once on the server)
+  Dialect, Model, Stream, MaxOutputTokens (max_tokens /
+  max_completion_tokens), N (OpenAI n; needs n slots on one target),
+  SessionHints (11.8), Chain (block hash, chain hash, char count per block),
+  HasImages, Body (raw bytes in a pooled buffer).
+  Unknown fields are ignored for parsing and never removed (new client
+  features must pass through).
+
+8.3 Body rewriting
+  Only the top-level "model" value changes, to the model name of the target.
+  Done by copying with Utf8JsonReader/Utf8JsonWriter and replacing one
+  property; everything else stays as it was (Claude Code needs system blocks,
+  cache_control and all other fields unchanged).
+
+8.4 Headers
+  Request (server -> llama):
+    drop  hop-by-hop headers (Connection, Keep-Alive, TE, Transfer-Encoding,
+          Upgrade, Proxy-*), Host, Content-Length, Authorization, x-api-key,
+          X-Conversation-Id, Accept-Encoding (no compression on localhost; the
+          agent must be able to read the final event).
+    keep  everything else (anthropic-version, anthropic-beta, x-claude-code-*,
+          user headers).
+  Response (llama -> client):
+    drop  hop-by-hop headers; Content-Length on streams.
+    add   x-request-id (OpenAI) / request-id (Anthropic) with the Heico
+          request id; retry-after (integer seconds) on 503/529 from Heico.
+  The response "model" field is not changed (G-31).
+
+8.5 Streaming
+  - Never buffer beyond the per-client buffer; flush after every write.
+  - Pass llama's keep-alive comments through (Claude Code aborts a stream
+    after its idle timeout).
+  - Queued streaming requests: early headers after Api:EarlyHeadersAfter
+    (default 10 s), then keep-alives every Api:KeepAliveInterval (default
+    15 s): OpenAI ": keep-alive\n\n", Anthropic
+    "event: ping\ndata: {\"type\":\"ping\"}\n\n". After early headers every
+    failure is an in-stream error (8.6 F3/F4).
+
+8.6 Targeted fixes (G-07). Each is small, tested and logged at Debug.
+  F1  Error shape on /v1/messages: llama errors are OpenAI-shaped. Reshape to
+      {"type":"error","error":{"type":..,"message":..},"request_id":..}.
+  F2  Context length on Anthropic: map llama's exceed_context_size_error to
+      400 invalid_request_error whose message starts with "prompt is too
+      long" (Claude Code compacts on that). Verify the wording against the
+      current Claude Code before relying on it.
+  F3  Anthropic stream cut short (agent lost, llama crash) after a content
+      block started: end with "event: error" (api_error or
+      overloaded_error), never a clean EOF.
+  F4  OpenAI stream cut short: data: {"error":{...}} and close.
+
+8.7 Errors produced by Heico
+  Condition                     OpenAI                              Anthropic
+  ----------------------------  ----------------------------------  -------------------------------
+  Invalid JSON / fields         400 invalid_request_error           400 invalid_request_error
+  Unknown model                 404 invalid_request_error,          404 not_found_error
+                                code model_not_found
+  Images (v1)                   400 invalid_request_error           400 invalid_request_error
+  Prompt too long (estimate)    400 code context_length_exceeded    400 "prompt is too long: ..."
+  Body too large                413                                 413 request_too_large
+  Queue full or wait expired    503 + retry-after                   529 overloaded_error + retry-after
+  No target for the model       503 + retry-after                   529 overloaded_error + retry-after
+  Failure before first byte     retried (14.2), else 502            retried, else 529
+  Failure after first byte      in-stream error (F4)                in-stream error (F3)
+  Upstream timeout              504                                 504 timeout_error
+  llama-server's own errors are relayed (OpenAI) or reshaped (Anthropic, F1).
+
+8.8 count_tokens
+  Routed to the least busy loaded target of the model without taking a slot
+  (llama tokenizes on its HTTP thread). Bypasses the queue. If no target is
+  available, answer with an estimate from the learned characters per token,
+  so Claude Code keeps working.
+
+
+================================================================================
+9. MODEL CATALOG AND ALIASES
+================================================================================
+
+9.1 Source of truth
+  Agents report per instance its models (/v1/models; in router mode only
+  models with status "loaded" count, G-35), per-slot context, slot count,
+  capabilities and state. A model exists while at least one Ready target
+  reports it. Instances that cannot chat (embedding-only: no chat capability
+  in /props) are not chat targets.
+
+9.2 Identity (G-19)
+  Same name = same model. When targets of one name differ in per-slot
+  context or reported model file, the server logs a Warning; admission uses
+  each target's own context.
+
+9.3 Aliases (appsettings, read at startup)
+  "Models": {
+    "Aliases": { "claude-sonnet-*": "qwen3-coder-30b",
+                 "claude-haiku-*":  "qwen3-4b" },
+    "Hidden":  [ ]
+  }
+  Exact names beat patterns; longer patterns beat shorter ones. An alias
+  whose model has no target answers 503/529, not 404.
+
+9.4 GET /v1/models (G-40)
+  {"object":"list","data":[{"id":..,"object":"model","created":..,
+  "owned_by":"heico"}]} listing real models and exact aliases. Pattern
+  aliases ("claude-sonnet-*") match unlimited names and are not listed.
+  [PROPOSAL] A "Models:Published" array of concrete ids to list as well
+  (e.g. "claude-sonnet-4-5"), so Claude Code's picker shows them.
+  Claude Code's model discovery reads data[].id and keeps ids that contain
+  "claude" or "anthropic", so it works with this shape.
+
+
+================================================================================
+10. AGENT: DISCOVERY OF LLAMA-SERVER INSTANCES
+================================================================================
+
+10.1 Process listing (G-23)
+  Every Discovery:Interval (default 5 s):
+    ps -axww -o pid=,ppid=,lstart=,command=
+  (works on macOS and on Linux procps). Keep processes whose executable base
+  name is in Discovery:ExecutableNames (default "llama-server").
+  Arguments are split on whitespace. Quoted values with spaces (model paths)
+  may split wrongly; that is acceptable because identity and model names
+  come from HTTP probing, not from -m.
+
+10.2 Argument parsing (tolerant)
+  --host, --port, --alias, -np/--parallel, -c/--ctx-size, --cache-ram,
+  -kvu/--kv-unified, --models-dir/--models-preset (router mode),
+  --api-key/--api-key-file (G-24: skip the instance, Warning),
+  --no-slots (skip, Warning: slots required, G-17).
+  No --port: probe Discovery:DefaultPorts (default [9931, 8080]).
+  Host 0.0.0.0, empty or a list -> 127.0.0.1; :: -> [::1]; *.sock -> skip.
+
+10.3 Router mode [DROPPED, G-48]
+  Not supported. A router answers /v1/models with several models and
+  /slots only with ?model=, so the prober reports it as Failed or
+  Unsupported and it is never routed to.
+
+10.4 Probing and instance states (implemented in step 1.1, G-47, G-51)
+  LlamaInstance polls every Llama:PollInterval (default 1 s), each probe
+  limited by Llama:Timeout (default 2 s):
+    GET /v1/models  data[0].id, aliases, meta.n_ctx, meta.n_ctx_train
+    GET /slots      number of entries = total, is_processing = busy
+  Probe results: Ready, Loading (503), Unreachable (connection refused),
+  Unsupported (401, 403, 501: API key or --no-slots), Failed (timeout,
+  other status, broken JSON, body over 1 MiB, no model id).
+  Instance states:
+    Unknown      before the first conclusive probe
+    Loading      503 "Loading model" (also seen while llama restarts)
+    Ready        model and slots read
+    Unsupported  Warning; never routed to
+    Gone         connection refused (at once: on localhost nothing
+                 listens), or 3 Failed probes in a row (a busy llama can
+                 delay /slots until its current batch ends)
+  Reports: onLoaded when the instance becomes Ready or its model id
+  changes; onGone when a loaded instance leaves Ready. They come in pairs
+  (a model swap is gone then loaded). Busy-slot changes are not reported:
+  BusySlots is read when needed. Model keeps the last loaded model, so the
+  gone report knows which model left.
+  Later: Draining (agent draining, 14.3) and removal when ps no longer
+  sees the process (1.5, 1.8).
+  Every Discovery:LoadSampleInterval (default 1 s) the agent sends one
+  LoadSample message with the busy-slot counts of all instances. The server
+  compares them with its own counts; a persistent difference is foreign
+  load (Warning, G-36).
+
+10.5 Instance identity
+  InstanceKey = hash(machine id, pid, port, start time). A restarted
+  llama-server is a new instance (empty cache, possibly different speed). The
+  agent gives each instance a 32-bit handle for the protocol.
+  After an agent reconnects (tunnel blip), instances with the same key keep
+  their statistics and residency on the server for Routing:ReconnectGrace
+  (default 5 min): llama's cache did not go anywhere.
+
+10.6 Operator guidance for llama-server (documented, not enforced)
+  --host 127.0.0.1, no --api-key (G-24), slots on (default), an explicit -np,
+  a large --cache-ram (as much RAM as can be spared: it is the cache), and
+  --sse-ping-interval at its default 30.
+
+
+================================================================================
+11. ROUTING: STATISTICS, CACHE ESTIMATION, COST, DISPATCH
+================================================================================
+
+11.1 Problem statement
+  For each queued request r and each eligible target t, estimate the time to
+  first token of r on t and the harm r does to work already running on the
+  same GPU(s). Pick the minimum. Repeat as the state changes (late binding).
+  The inputs:
+    - prompt tokens of r already cached on t (11.3-11.5);
+    - measured speed of t at its current occupancy and its machine's
+      occupancy (11.6);
+    - time until t has a free slot (11.6);
+    - effect on running requests on the same machine (11.7).
+
+11.2 Inputs the server has
+  Exact: its own dispatches, in-flight requests per target and machine, slot
+  counts (G-36, the server is the only client).
+  Measured per request (ResponseStats from the agent): cache_n, prompt_n,
+  prompt_ms, predicted_n, predicted_ms, time to first byte, total time.
+  Sampled: busy slots per instance from /slots (consistency check).
+
+11.3 Prefix chain hashing
+  Goal: hash k identifies "the prompt up to and including block k"; requests
+  that share k blocks share k hashes. Computed on the client request, no
+  tokenizer.
+  Blocks:
+    B0  model name + dialect + canonical tools (+ Anthropic tool_choice).
+    B1  system prompt (OpenAI leading system/developer messages; Anthropic
+        "system").
+    B2.. one block per message: role and canonical content (text, tool
+        calls, tool results, name, reasoning when present).
+    Messages longer than Routing:SplitChars (default 8,192 chars) are split
+    into fixed-size sub-blocks, so long shared documents match partially.
+  Canonical form: each block's JSON re-serialized compactly with property
+  order kept; strings as UTF-8.
+  Normalizations (must match llama, or hashes diverge where the cache does
+  not):
+    N1  Claude Code attribution block: a system text starting with
+        "x-anthropic-billing-header:" has its cch=xxxxx value replaced by
+        "fffff", as llama.cpp does.
+    N2  Anthropic cache_control markers are left out of the hash.
+    N3  The dialect is part of B0 (OpenAI and Anthropic render differently).
+  Hash: XxHash3 64-bit (System.IO.Hashing) over (previous chain hash || block
+  bytes), seeded with a random value per process (G-22).
+  Tokens per node: chars up to the block / cpt(model); cpt (chars per token)
+  is learned per model from feedback: prompt chars / (cache_n + prompt_n).
+  Prior 3.6.
+
+11.4 Prefix index (age-based residency, G-32)
+  Per model: Dictionary<ulong, Node>.
+    Node: Tokens, LastSeen, per-target Residency entries:
+      (TargetId, TokensProcessedAtLastUse, Confirmed, Leases)
+  Per target:
+    TokensProcessed  counter of all prefill and decode tokens on the target;
+                     the clock of its cache (llama evicts by new content,
+                     not by time).
+    Capacity C_t     tokens of prefix the target can keep; learned from
+                     feedback (11.5). Prior: Routing:CapacityPriorTokens
+                     (default 65,536) or slots * n_ctx, whichever is
+                     larger.
+  Lookup for r on t: walk r's chain from the start; the deepest node k with a
+  residency entry on t gives
+      age       = TokensProcessed_t - TokensProcessedAtLastUse
+      rho(age)  = 1 / (1 + exp((age - C_t) / (0.15 * C_t)))
+      matched_t = Tokens(k) * rho(age)
+  [PROPOSAL, follows from 6.3] Lease rule: while a request that used node k
+  on t is still running, that copy is in its slot and unavailable to another
+  request on t. A node with Leases > 0 on t counts as not resident for new
+  requests on t, unless it was confirmed by two or more different completed
+  requests (several saved prompts contain it).
+  [PROPOSAL] Keep rule: if Tokens(k) is under 25 % of the longest sequence
+  last confirmed on t that contains k, llama will not load it from RAM:
+  matched_t uses the next shorter confirmed sequence or 0.
+  Updates:
+    dispatch    r's chain nodes get residency on t (TokensProcessedAtLastUse
+                = now, Leases + 1, Confirmed = false).
+    completion  Leases - 1; feedback confirms or corrects (11.5); the last
+                node records the real prompt token count.
+    failure     tentative entries of r removed.
+    removal     all residency of a removed target dropped (after
+                ReconnectGrace if it may come back, 10.5).
+  Memory bound Routing:MaxNodesPerModel (default 1,000,000); least recently
+  seen nodes go first. About 100 bytes per node plus 32 per residency entry.
+
+11.5 Feedback: the cache hit score (G-34)
+  ResponseStats gives cache_n (actual cached tokens) for every request. The
+  server compares it with the matched_t it predicted at dispatch:
+    - close: residency confirmed (Confirmed = true).
+    - much lower: the prefix was gone. C_t *= 0.9 (not below a floor); the
+      nodes deeper than the actual match lose their residency on t.
+    - higher than predicted at a large age: C_t *= 1.05 (not above a
+      ceiling).
+  Per target the server keeps:
+    HitRatio       sum cache_n / sum (cache_n + prompt_n), EWMA and totals
+    PredictionErr  mean |predicted - cache_n| / prompt tokens
+  These are the cache hit score shown in the state endpoint and the main
+  quality signal for routing (no simulator, G-34). A target with a high
+  PredictionErr gets less weight on its cache estimate (confidence factor in
+  11.7).
+
+11.6 Statistics and performance estimation (G-18, G-34, G-42)
+  Recorded on every completion, per target, keyed by occupancy at dispatch
+  and averaged over the request's lifetime:
+    k   busy slots on the target (own occupancy, including this request)
+    K   busy slots on the whole machine (all instances of the agent)
+  Measurements:
+    prefill TPS  = prompt_n / (prompt_ms / 1000)          (if prompt_n > 0)
+    decode TPS   = predicted_n / (predicted_ms / 1000)    per stream
+    restore cost = (agent TTFB - prompt_ms - queue) / cache_n
+                   (time to load a cached prompt from RAM; small but real)
+    output len   = predicted_n per (model, request class)
+  Model (simple, learned online with EWMA, alpha 0.2):
+    P_t(k, K) = P0_t / (1 + a_t * (k - 1) + b_t * (K - k))
+    D_t(k, K) = D0_t / (1 + c_t * (k - 1) + d_t * (K - k))
+    P0, D0: speed when alone; a, c: slow-down from the target's own other
+    slots; b, d: slow-down from other instances on the same machine (shared
+    GPU). Fitted by keeping EWMA tables per (k bucket, K bucket) and solving
+    the four factors by least squares every Routing:RefitInterval (default
+    30 s). Instances on separate GPUs simply learn b, d near 0.
+    Buckets: 1, 2, 3-4, 5-8, 9-16, 17+.
+  Priors: fleet median of the same model, else Routing:PriorPrefillTps
+  (default 1,000) and Routing:PriorDecodeTps (default 30).
+  Also kept: tokens per second per agent per model (sum over its targets) for
+  the state endpoint, exactly as the owner asked.
+
+11.7 Cost function and dispatch decision
+  For request r on target t on machine m, with k_t busy slots of S_t and K_m
+  busy slots on m:
+    U_t       = N_r - conf_t * matched_t          uncached prompt tokens
+    Wait_t    = 0 if k_t + n_r <= S_t; otherwise the earliest expected end
+                among running requests on t:
+                min_j (prefill_left_j / P_t + out_left_j / D_t)
+    Prefill_t = U_t / P_t(k_t + 1, K_m + 1) + matched_t * restore_t
+    TTFT_t    = Wait_t + Prefill_t + RTT_m
+    Harm_t    = extra time imposed on every running request j on machine m
+                (all its instances, because GPUs may be shared):
+                sum_j out_left_j * (1/D_j(k', K_m + 1) - 1/D_j(k', K_m))
+                + Prefill_t * share_m   (prefill steals decode steps;
+                                         share learned, prior 0.5)
+    Evict_t   = (U_t / C_t) * HitRatio_t * Routing:EvictValueSeconds
+                (pushing new content through t's cache costs other
+                conversations their hits)
+    Cost_t    = TTFT_t + w_harm * Harm_t + w_evict * Evict_t
+  conf_t is the confidence factor from 11.5 (1 when predictions are good).
+  out_left_j uses the request's max_tokens capped by the learned output
+  length for its model and class.
+  Defaults: w_harm 0.3, w_evict 0.2, EvictValueSeconds 2 (all per model in
+  settings; tuned from the live statistics).
+
+  Decision:
+    - Eligible: Ready target of the model, not draining, circuit closed,
+      per-slot context >= N_r + expected output.
+    - F = cheapest target with a free slot now; B = cheapest overall.
+    - B has a free slot -> dispatch to B.
+    - B busy and Cost_B + Routing:WaitMargin (default 0.5 s) < Cost_F ->
+      reserve B: the request waits for a slot on B until
+      Routing:MaxReservation (default min(2 * Wait_B, 30 s)), then is
+      evaluated again.
+    - Otherwise dispatch to F.
+    - Anti-herding: targets within Routing:TieBand (default 5 %) of the best
+      cost are chosen at random, weighted by free slots.
+  Cost per decision: O(targets of the model + running requests on their
+  machines). Each decision is logged at Debug with all terms.
+
+  What this produces without special cases:
+    - Conversations stay on their target while it can take them.
+    - When a target or its GPU is saturated, requests spill to other targets
+      once a cold prefill there is cheaper than waiting; hot prefixes get
+      copies on more targets on demand.
+    - Instances that share a GPU with busy neighbours look slower and get
+      less new work.
+    - Long cold prompts prefer fast idle targets; short warm prompts prefer
+      their cache even on a slower machine.
+
+11.8 Session hints
+  x-claude-code-session-id, x-claude-code-agent-id, x-claude-code-request-
+  class, x-claude-code-context-compacted, OpenAI prompt_cache_key, user,
+  safety_identifier, Anthropic metadata.user_id.
+  A hint maps to the target that last served it. When the chain match is
+  empty (first turn, after compaction), that target gets a bonus of
+  Routing:HintBonusSeconds (default 0.5) in the cost. Hints never force a
+  route. x-claude-code-context-compacted drops the session's old mapping.
+
+11.9 Things that break prefix reuse
+  - Templates that rewrite history (e.g. drop earlier reasoning): the cache
+    diverges a little before the chain does; feedback lowers the predicted
+    match for that model.
+  - Clients that put timestamps or random ids at the start of the system
+    prompt: chains diverge at B1 for everyone. When a model's B1 hashes are
+    almost never repeated, log a Warning naming the model.
+  - Changed tools: everything after B0 diverges (correct).
+  - Sampling parameters do not affect the prompt.
+
+11.10 Bursts of requests with a shared prefix (corrected in 1.1)
+  Version 1.0 proposed holding sibling requests (e.g. parallel subagents)
+  until the first one had prefilled the shared prefix, then sending them to
+  the same instance. That does not work with llama.cpp: a cached prefix is
+  in one slot at a time (6.3), so concurrent siblings on one instance each
+  prefill it again. The cost function handles bursts as they are: each
+  sibling goes where its shared prefix is idle, or cold to the cheapest
+  free target, or waits for a running sibling to finish when that is cheaper
+  (Wait_t with the lease rule). No special mechanism.
+
+
+================================================================================
+12. QUEUEING, ADMISSION, OVERLOAD, PRIORITIES
+================================================================================
+
+12.1 Queues
+  One queue per model; aliases share their model's queue. An entry holds the
+  envelope, enqueue time, deadline, optional reservation (target, expiry)
+  and the client's cancellation token.
+
+12.2 Limits (G-41, all in appsettings; defaults may change later)
+  Queue:MaxPerModel        1,000     -> 503 / 529 when full
+  Queue:MaxWait            60 s      -> 503 / 529 when expired
+  Queue:MaxBypass          8         (starvation guard, 12.3)
+  Api:MaxBodyBytes         32 MiB    -> 413
+  Api:EarlyHeadersAfter    10 s
+  Tunnel:ClientBufferBytes 1 MiB     per streaming client
+  Upstream timeouts        14.1
+
+12.3 Dispatch loop
+  One dispatcher per model, event-driven: woken when a request arrives, a
+  slot on a target of the model frees, a target joins or leaves, or a
+  reservation expires. Each wake-up:
+    1. Answer and remove cancelled and expired entries.
+    2. Take the oldest Routing:Window (default 16) entries.
+    3. Decide dispatch / reserve / wait for each (11.7). A younger entry may
+       go before an older one only when the older one is reserved or has no
+       eligible free target, at most Queue:MaxBypass times.
+    4. Dispatch.
+  Because several models can share a machine (and a GPU), machine occupancy
+  is shared state read by all dispatchers; dispatch updates it atomically.
+
+12.4 Late binding
+  A request leaves the Heico queue only when its target has a free slot in
+  the server's accounting. llama's internal queue stays empty; routing stays
+  informed until the last moment.
+
+12.5 Fairness
+  No client identity in v1: FIFO with bounded bypass. With API keys later:
+  weighted fair queuing per key inside each priority class.
+
+12.6 Priority classes [FUTURE, designed]
+  interactive (chat, coding main turns) > background (subagents,
+  compaction, auxiliary) > batch (offline, OpenAI service_tier "flex").
+  Sources: header x-heico-priority, API key default, service_tier,
+  x-claude-code-request-class. Strict priority with aging (a request older
+  than its class wait limit moves up one class). Per class: own cost
+  weights, own MaxWait, and a cap on the share of slots per target (e.g.
+  batch at most 70 %) so interactive work always finds room.
+
+
+================================================================================
+13. TUNNEL PROTOCOL EXTENSIONS
+================================================================================
+
+Frame format and handshake stay as in project.md Part V. The protocol version
+becomes 2 and must match exactly (G-26).
+
+13.1 Message numbers (G-25)
+  Simple and raw messages (20-39):
+    20 InstanceRemove   A->S Message         ext = instance handle
+    21 RequestBody      S->A PayloadMessage  ext = stream id, body chunk <= 64 KiB
+    22 RequestEnd       S->A Message         ext = stream id
+    23 ResponseBody     A->S PayloadMessage  ext = stream id, bytes as read
+    24 ResponseEnd      A->S Message         ext = stream id
+    25 Cancel           S->A Message         ext = stream id
+    26 StreamError      A->S PayloadMessage  ext = stream id, payload = u16
+                                             ErrorCode + UTF-8 text
+    27 AgentDraining    A->S Message         ext = 0
+  MessagePack messages (140-159):
+    140 InstanceUpsert  A->S  handle, key, endpoint, state, models (name,
+                              capabilities), slots, n_ctx per slot, KV
+                              unified flag, cache-ram setting, build info
+    141 LoadSample      A->S  per handle: busy slots, deferred count
+    142 RequestHead     S->A  ext = stream id; handle, model, method, path,
+                              headers, body length
+    143 ResponseHead    A->S  ext = stream id; status, headers
+    144 ResponseStats   A->S  ext = stream id; cache_n, prompt_n, prompt_ms,
+                              predicted_n, predicted_ms, ttfb_ms, total_ms
+  Stream ids are allocated by the server: u32, increasing, never reused
+  while alive.
+  New ErrorCode values for StreamError [PROPOSAL]: 520 UpstreamUnavailable
+  (connect refused), 521 UpstreamTimeout, 522 UpstreamProtocolError, 523
+  InstanceGone, 524 AgentDraining.
+
+13.2 Request direction (server -> agent)
+  The server already holds the whole body. It sends RequestHead, the body in
+  64 KiB RequestBody chunks, RequestEnd. The agent assembles the body (llama
+  reads the whole body before starting anyway) and then makes one HTTP call.
+  Memory on the agent is bounded by Api:MaxBodyBytes times its concurrent
+  streams (itself bounded by slots).
+
+13.3 Response direction and flow control (G-27, G-28)
+  Facts: one stream produces about 10-15 KB/s (50 tokens/s, ~250 bytes per
+  SSE event). llama keeps generating even when its HTTP writer is blocked,
+  so pausing the agent would not save GPU time.
+  Server side:
+    - The agent connection's reader never waits on a client. It puts each
+      ResponseBody into that stream's buffer (bounded by
+      Tunnel:ClientBufferBytes, default 1 MiB, about a minute of tokens).
+    - One writer task per streaming client drains its buffer into Kestrel
+      and flushes after each write.
+    - Buffer full: the client is too slow or gone. Send Cancel (frees the
+      llama slot), close that client, log a Warning. No other stream is
+      affected.
+  Sender side (both directions), one writer task per connection:
+    - Two priority lanes: lane 1 control and response data (heartbeat,
+      Cancel, reports, ResponseHead/Body/Stats/End, RequestHead, RequestEnd);
+      lane 2 RequestBody chunks. Lane 1 always goes first; lane 2 sends one
+      64 KiB chunk at a time, round-robin between streams.
+    - Batched writes: take everything queued (up to Tunnel:WriteBatchBytes,
+      default 256 KiB), write it, flush once. Fewer syscalls and TLS records
+      under load; one flush of latency when idle.
+    - A frame is never written partially (the contract of today's
+      SendAsync is kept).
+  Throughput check: 800 streams * 15 KB/s = 12 MB/s, far below what one TLS
+  connection carries. The remaining cost of a single connection is that
+  packet loss briefly stalls all its streams.
+
+13.4 Cancellation and errors
+  - Client gone -> Cancel -> agent aborts the HTTP request -> llama stops ->
+    ResponseEnd or StreamError. The server frees the slot on that answer or
+    after Tunnel:CancelGrace (default 5 s).
+  - Agent connection lost: all its streams fail; before ResponseHead they are
+    retried (14.2), after it they end with an in-stream error.
+  - The agent refuses more concurrent streams per instance than slots + 2
+    (StreamError), so a server bug cannot flood llama.
+
+13.5 Heartbeat and RTT
+  Unchanged. RTT per machine is taken from request round trips (time from
+  RequestEnd sent to ResponseHead received minus the agent's reported
+  pre-header time), EWMA.
+
+
+================================================================================
+14. FAILURE HANDLING, DRAIN, SHUTDOWN
+================================================================================
+
+14.1 Timeouts (all configurable)
+  Queue:MaxWait                60 s
+  Upstream:FirstByteTimeout    max(120 s, 3 * estimated prefill)
+  Upstream:IdleTimeout         90 s without bytes on a running stream
+                               (llama pings every 30 s)
+  Tunnel:CancelGrace           5 s
+  Discovery:ProbeTimeout       2 s
+  Agent:DrainTimeout           10 min
+  Server:DrainTimeout          30 s
+  Existing handshake and heartbeat timeouts (project.md).
+
+14.2 Retries
+  Only when nothing reached the client and generation provably did not start
+  (no ResponseHead): agent lost, connection to the instance refused, 503
+  from a loading instance. Re-queue at the front, excluding the failed
+  target, at most Upstream:MaxRetries (default 2). Never after the first
+  byte, never on 4xx.
+
+14.3 Agent drain (G-37)
+  SIGTERM or Ctrl+C on the agent: send AgentDraining. The server stops
+  dispatching to its targets (reservations move elsewhere) but lets running
+  streams finish. The agent exits when its streams are done or after
+  Agent:DrainTimeout. A second signal exits at once (running streams fail).
+
+14.4 Circuit breaker per target
+  Open after 5 consecutive failures within 60 s; no dispatch for 30 s; then
+  one trial request; a healthy probe also closes it.
+
+14.5 Loss and restart
+  Agent loss: its targets leave the catalog; statistics and residency are
+  kept for ReconnectGrace in case the same instances come back.
+  llama restart: new instance key, fresh state.
+  Server restart: agents reconnect and re-send InstanceUpsert; statistics
+  and the index start empty and are relearned within minutes.
+
+14.6 Server shutdown
+  Stop accepting API requests (503 / 529), let streams finish up to
+  Server:DrainTimeout, then cancel the rest and close agents with
+  ServerStopping (as today).
+
+
+================================================================================
+15. PERFORMANCE TARGETS
+================================================================================
+
+  Fleet: 100 instances * 8 slots = 800 concurrent streams, ~40,000 SSE
+  events/s, ~12 MB/s through the server.
+  Heico overhead to first byte (server + agent, no queue, no network):
+    < 5 ms p99.
+  Routing decision: < 200 us p99 at 100 targets.
+  Sustained: 500 new requests/s on one server.
+  Memory: index <= 200 MB at defaults; client buffers bounded at 1 MiB each.
+  Code rules: pooled buffers (ArrayPool), no SSE parsing on the server,
+  async IO only, one writer per connection, immutable catalog snapshots,
+  monotonic clock (Stopwatch) for all timing.
+
+
+================================================================================
+16. SECURITY
+================================================================================
+
+  - Server <-> agent: unchanged (TLS + mutual HMAC proof).
+  - API: plain HTTP (G-29), no client auth (G-11). Must run behind a private
+    network or an authenticating TLS proxy. The server logs a Warning at
+    startup while auth is off.
+  - State endpoint: separate listener bound to 127.0.0.1 only (17.2).
+  - llama-server: no API key (G-24), so it must listen on 127.0.0.1; the
+    agent warns when an instance listens on a public address.
+  - The server strips client credentials before forwarding.
+  - Prompts and responses are never logged (sizes, hashes, ids only).
+  - Body size limit, JSON depth limit, Kestrel limits (header timeout,
+    minimum request data rate, max concurrent connections).
+  - Hash seed random per process (G-22): clients cannot craft colliding
+    chains.
+
+
+================================================================================
+17. LOGGING AND THE STATE ENDPOINT
+================================================================================
+
+17.1 Console logs (G-15)
+  Info     agent joined/left/draining; instance added/removed/state change
+           (model, slots, n_ctx); model added/removed from the catalog;
+           server start/stop.
+  Warning  rejected requests (queue full, expired, unknown model); slow
+           client dropped; circuit opened; foreign load; model name
+           conflicts; suspicious prefixes (11.9); instances skipped
+           (API key, no slots, public bind).
+  Error    unexpected exceptions; agent protocol violations.
+  Debug    one line per request at completion: id, model, target, dialect,
+           stream, queue ms, ttft ms, prompt tokens, predicted vs actual
+           cached tokens, output tokens, duration, outcome. One line per
+           routing decision with all cost terms.
+  Verbose  load samples, frames, index updates.
+
+17.2 State endpoint (G-38)
+  GET /state on Admin:Address:Admin:Port (default 127.0.0.1:9095), JSON:
+    agents (machine, connected since, draining), instances (state, slots
+    busy/total, n_ctx), models and aliases, queues (depth, oldest wait),
+    statistics per target (prefill and decode TPS by occupancy, fitted
+    factors, HitRatio, PredictionErr, C_t), tokens per second per agent per
+    model, request counters per outcome.
+  Read-only; built from the immutable snapshots; no locks on hot paths.
+
+
+================================================================================
+18. CONFIGURATION
+================================================================================
+
+Server appsettings.json, new sections (existing keys unchanged):
+  "Api":      { "Address": "0.0.0.0", "Port": 8080, "MaxBodyBytes": 33554432,
+                "EarlyHeadersAfter": "00:00:10", "KeepAliveInterval": "00:00:15" },
+  "Admin":    { "Address": "127.0.0.1", "Port": 9095 },
+  "Models":   { "Aliases": { }, "Hidden": [ ] },
+  "Queue":    { "MaxPerModel": 1000, "MaxWait": "00:01:00", "MaxBypass": 8 },
+  "Routing":  { "SplitChars": 8192, "MaxNodesPerModel": 1000000,
+                "CapacityPriorTokens": 65536, "PriorCharsPerToken": 3.6,
+                "PriorPrefillTps": 1000, "PriorDecodeTps": 30,
+                "WeightHarm": 0.3, "WeightEvict": 0.2, "EvictValueSeconds": 2,
+                "WaitMargin": "00:00:00.5", "MaxReservation": "00:00:30",
+                "TieBand": 0.05, "Window": 16, "HintBonusSeconds": 0.5,
+                "RefitInterval": "00:00:30", "ReconnectGrace": "00:05:00" },
+  "Upstream": { "FirstByteTimeout": "00:02:00", "IdleTimeout": "00:01:30",
+                "MaxRetries": 2 },
+  "Tunnel":   { "ClientBufferBytes": 1048576, "WriteBatchBytes": 262144,
+                "CancelGrace": "00:00:05" },
+  "Server":   { ..., "DrainTimeout": "00:00:30" }
+
+Agent appsettings.json:
+  "Discovery": { "Interval": "00:00:05", "LoadSampleInterval": "00:00:01",
+                 "ExecutableNames": [ "llama-server" ],
+                 "DefaultPorts": [ 9931, 8080 ], "ProbeTimeout": "00:00:02" },
+  "Agent":     { "DrainTimeout": "00:10:00" }
+  "Llama:BaseUrl" becomes unused with discovery; remove with the owner's
+  approval.
+
+All values are read once in the config constructors, one Get(key, default)
+per line (project.md Part IV section 5).
+
+
+================================================================================
+19. TESTING STRATEGY
+================================================================================
+
+19.1 Unit tests
+  ps output parsing (macOS and Linux fixtures, router children, skipped
+  instances), argument parsing, chain hashing (equal prefixes, N1-N3,
+  splitting), residency and decay, lease and keep rules, feedback
+  corrections, statistics fitting (synthetic data with known factors),
+  cost terms (table-driven), dispatcher decisions (fake clock), error
+  reshaping F1-F4, header filtering, model rewrite (other bytes unchanged),
+  alias resolution, /v1/models shape, buffer overflow handling, frame
+  scheduler ordering.
+
+19.2 Fake llama-server (G-39)
+  In-process HTTP server implementing /health, /props, /v1/models, /slots,
+  /v1/chat/completions, /v1/messages, count_tokens, with:
+    - configurable slots, unified KV on/off, RAM cache size in tokens;
+    - llama's real cache algorithm (6.3) with characters as tokens: idle
+      slot LCP choice, RAM cache with move-on-load, the 25 % keep rule,
+      dedup, oldest-first eviction, save at next task;
+    - simulated prefill and decode speed with delays, slowed by its own and
+      by "machine" occupancy (several fakes can share a virtual GPU);
+    - timings and usage in responses, SSE with pings, scripted errors,
+      abort on disconnect.
+  The fake implements llama's algorithm, not Heico's estimate, so tests are
+  not circular.
+
+19.3 End-to-end tests (server + agent + fakes, loopback)
+  Streaming and non-streaming in both dialects; early headers and
+  keep-alives; cancellation reaches the fake; slow client dropped without
+  affecting other streams; agent lost before and after the first byte;
+  retries; queue full and expiry; context too long; unknown model; aliases;
+  discovery adding and removing instances; agent drain.
+
+19.4 Routing behaviour tests (instead of a simulator, G-34)
+  Deterministic scenarios with several fakes and short speeds:
+    - turns of one conversation stay on one target while it is free;
+    - a saturated target makes the next turn spill to another target when
+      waiting is more expensive;
+    - two instances sharing a virtual GPU get less work than an idle one;
+    - feedback lowers C_t after forced evictions and the predictions
+      converge;
+    - parallel siblings do not all go to one target.
+  Plus the live statistics (HitRatio, PredictionErr, TPS) in the state
+  endpoint during manual runs.
+
+19.5 Manual checks (owner)
+  Real llama-server on one and then several machines; OpenAI SDK and Claude
+  Code against the server; compare predicted and actual cached tokens in
+  the Debug log and the state endpoint.
+
+19.6 Load tests (phase 8)
+  A load generator against the server with fake backends: 800 concurrent
+  streams, 500 requests/s; check overhead, memory, no leaks after an hour.
+
+
+================================================================================
+20. IMPLEMENTATION PLAN
+================================================================================
+
+20.1 How to read this plan
+  Order is layer by layer (G-45). Each step is one reviewable change (G-46)
+  and passes the four gates of 1.3. Per step:
+    New      planned new files (names are proposals, settled at gate 1)
+    Edit     existing files that will need changes (gate 3). Files marked
+             [care] are the owner's core classes: propose edits with extra
+             care and expect discussion.
+    Tests    what gate 4 adds
+    Needs    steps or decisions it depends on
+  Status markers: [todo] [g1] [g2] [g3] [done] = last gate passed.
+  Paths are relative to the repo root. HC = Heico.Core, HS = Heico.Server,
+  HCl = Heico.Client, HT = Heico.Tests.
+  Rule of thumb for size: if gate 1 lists more than 3 new classes or more
+  than 2 edited files, split the step.
+
+20.2 Phase 0 - Preparation (owner)
+  0.1 Commit the pending SlotTable move.                              [todo]
+  0.2 Answer Q-18 to Q-21 (22.1).                                     [todo]
+  0.3 Optional: pick project.md section IX.1 items to fix first.      [todo]
+  0.4 Update project.md roadmap: milestones M6-M9 replaced by this plan.
+      Edit: project.md.                                               [todo]
+
+20.3 Phase 1 - Discovery, catalog, state endpoint
+  Goal: the server knows every llama-server instance and model in the
+  fleet, and shows them.
+
+  1.1 One llama: LlamaInstance (G-47)                                  [done]
+      One instance per llama-server, for now the one at Llama:BaseUrl.
+      Polls /v1/models and /slots, keeps model and slot information,
+      states and reports as in 10.4. Includes the old 1.1 (fake llama,
+      now on HttpListener, G-50) and the old 1.6 (prober).
+      New   HCl/Llama/LlamaInstance.cs, LlamaState.cs, LlamaProber.cs,
+            ProbeResult.cs, ProbeState.cs, LlamaModel.cs,
+            HT/Fakes/FakeLlama.cs
+      Edit  HCl/ClientConfig.cs (Llama:PollInterval, Llama:Timeout),
+            HCl/appsettings.json, HCl/Router/Agent.cs (one instance, empty
+            callbacks), HT/appsettings.json, HT/ConfigurationTests.cs
+      Tests HT/Llama/LlamaProberTests.cs (14), LlamaInstanceTests.cs (12).
+  1.1a Requests through LlamaInstance                                  [todo]
+      SendAsync(HttpRequestMessage, token): response returned after the
+      headers, body streamed; refused when not Ready; ActiveRequests count
+      (Heico's own requests, compared with BusySlots for foreign load); a
+      connection error triggers an immediate poll. Header filtering,
+      cancellation and stats stay in the phase 3 proxy.
+      Edit  HCl/Llama/LlamaInstance.cs
+      Needs 1.1
+      Tests with the fake: streamed body, refused when not ready, counts.
+  1.2 ps output parser (pure)                                          [todo]
+      Parses `ps -axww -o pid=,ppid=,lstart=,command=` lines into process
+      records (pid, ppid, start time, executable, arguments).
+      New   HCl/Discovery/ProcessRecord.cs, HCl/Discovery/PsOutputParser.cs
+      Tests macOS and Linux fixtures, odd spacing, truncated lines.
+  1.3 llama-server argument parser (pure)                              [todo]
+      Reads --host, --port, --alias, -np, -c, --cache-ram, -kvu, router
+      flags, --api-key(-file), --no-slots; resolves the endpoint (host
+      normalization, default ports) and the skip reason (API key, no slots,
+      .sock, public bind warning).
+      New   HCl/Discovery/LlamaArguments.cs, HCl/Discovery/LlamaArgumentParser.cs
+      Tests one per flag, skip reasons, defaults, unknown flags ignored.
+  1.4 Agent discovery settings                                         [todo]
+      Discovery:Interval, LoadSampleInterval, ExecutableNames,
+      DefaultPorts, ProbeTimeout.
+      New   none (gate 2 skipped)
+      Edit  HCl/ClientConfig.cs, HCl/appsettings.json, HT/TestConfig.cs
+      Tests defaults and values from the settings file.
+  1.5 Process scanner                                                  [todo]
+      Runs ps, applies 1.2 and 1.3, drops router children (parent is a
+      llama-server), returns candidate endpoints; diff against the
+      previous scan (added, removed).
+      New   HCl/Discovery/ProcessScanner.cs, HCl/Discovery/ScanResult.cs
+      Needs 1.2, 1.3, 1.4
+      Tests with an injected ps runner returning fixtures.
+  1.6 Prober                                                  [done in 1.1]
+  1.7 Instance key, handle and Draining                                [todo]
+      What 1.1 left out: instance key (10.5), 32-bit handle for the
+      protocol, Draining state (14.3).
+      Edit  HCl/Llama/LlamaInstance.cs, HCl/Llama/LlamaState.cs
+      Tests key stable for the same process, new key after a restart.
+  1.8 Discovery service                                                [todo]
+      Periodic loop: scan, probe, update states, raise "changed" and
+      "removed" events, collect load samples.
+      New   HCl/Discovery/DiscoveryService.cs
+      Edit  HCl/Router/Agent.cs (start and stop the service)
+      Needs 1.1, 1.5, 1.7
+      Tests with fakes started and stopped; events in order.
+  1.9 Protocol v2: agent state messages                                [todo]
+      InstanceUpsert (140), InstanceRemove (20), LoadSample (141),
+      AgentDraining (27); protocol version 2.
+      New   HC/Protocol/Messages/InstanceUpsert.cs, LoadSample.cs
+      Edit  HC/Protocol/MessageType.cs, HC/Configuration.cs (version) [care]
+      Tests round trips, MessageType coverage test, version mismatch refused.
+  1.10 Agent sends reports                                             [todo]
+      On change: InstanceUpsert / InstanceRemove; every LoadSampleInterval:
+      LoadSample; after reconnect: full resend.
+      New   HCl/Router/InstanceReporter.cs
+      Edit  HCl/Router/Connection.cs [care], HCl/Router/Agent.cs
+      Needs 1.8, 1.9
+      Tests with a fake server (TestConnection) receiving the messages.
+  1.11 Server instance registry                                        [todo]
+      Per agent: instances by handle; all removed on disconnect; Info logs;
+      duplicate agent rule (Q-18).
+      New   HS/Catalog/AgentInstances.cs, HS/Catalog/InstanceInfo.cs
+      Edit  HS/Router/Connection.cs [care] (HandleAsync), HS/Router/AgentServer.cs
+      Needs 1.9
+      Tests messages in, registry state out; disconnect clears.
+  1.12 Catalog snapshot and aliases (pure)                             [todo]
+      Models -> targets, alias resolution (exact, longest pattern), Hidden,
+      immutable snapshot rebuilt on change.
+      New   HS/Catalog/CatalogSnapshot.cs, HS/Catalog/ModelTarget.cs,
+            HS/Catalog/AliasTable.cs
+      Edit  HS/ServerConfig.cs (Models:Aliases, Models:Hidden)
+      Tests resolution rules, rebuild on change, sleeping/unhealthy excluded.
+  1.13 Catalog wiring                                                  [todo]
+      Registry changes rebuild the snapshot; model added/removed logs.
+      New   HS/Catalog/Catalog.cs
+      Edit  HS/Router/AgentServer.cs
+      Needs 1.11, 1.12
+      Tests e2e: fake llama started/stopped -> model appears/disappears
+      within one interval (phase 1 acceptance).
+  1.14 State endpoint                                                  [todo]
+      Second Kestrel listener on Admin:Address/Port, GET /state with agents,
+      instances, models. Needs the ASP.NET Core framework reference.
+      New   HS/State/StateEndpoint.cs, HS/State/StateView.cs
+      Edit  HS/Heico.Server.csproj, HS/Program.cs, HS/ServerConfig.cs
+      Tests GET /state returns the registry content; bound to 127.0.0.1.
+  1.15 Agent drain on SIGTERM                                          [todo]
+      Ctrl+C/SIGTERM: send AgentDraining, wait (no streams exist yet: wait
+      returns at once), disconnect; second signal exits at once. Server
+      marks the agent's targets Draining.
+      Edit  HCl/Program.cs, HCl/Router/Agent.cs, HS/Router/Connection.cs [care]
+      Needs 1.9, 1.11
+      Tests draining agent's targets leave the eligible set; clean exit.
+
+20.4 Phase 2 - Tunnel streams
+  Goal: many concurrent request/response streams over the single agent
+  connection, fast and bounded.
+
+  2.1 Stream messages                                                  [todo]
+      RequestHead (142), RequestBody (21), RequestEnd (22), ResponseHead
+      (143), ResponseBody (23), ResponseEnd (24), Cancel (25), StreamError
+      (26); ErrorCodes 520-524 if Q-21 is approved.
+      New   HC/Protocol/Messages/RequestHead.cs, ResponseHead.cs
+      Edit  HC/Protocol/MessageType.cs, HC/Protocol/ErrorCode.cs, MessageFactory.cs
+      Tests round trips, StreamError payload, extension = stream id.
+  2.2 Frame writer with priority lanes (new class only)                [todo]
+      Two lanes, batched writes up to WriteBatchBytes, one flush per batch,
+      frames never split, one writer task.
+      New   HC/Protocol/FrameWriter.cs
+      Tests ordering between lanes, round-robin of body chunks, batching,
+      cancellation, writer failure surfaces to senders.
+  2.3 ConnectionBase uses the frame writer                             [todo]
+      SendAsync enqueues to a lane; the handshake keeps direct writes until
+      the writer starts; Dispose stops the writer.
+      Edit  HC/Protocol/ConnectionBase.cs [care]
+      Needs 2.2
+      Tests all existing tests still pass; heartbeat never waits behind
+      body chunks.
+  2.4 Server stream table (pure)                                       [todo]
+      Stream ids, per-stream state, ResponseHead promise, bounded body
+      buffer (ClientBufferBytes) with overflow flag, fail-all on disconnect.
+      New   HS/Tunnel/ServerStream.cs, HS/Tunnel/ServerStreamTable.cs
+      Tests id allocation, overflow, fail-all, completion order.
+  2.5 Agent stream table (pure)                                        [todo]
+      Body assembly with size limit, per-instance concurrency cap (slots +
+      2), cancellation token per stream.
+      New   HCl/Proxy/AgentStream.cs, HCl/Proxy/AgentStreamTable.cs,
+            HCl/Proxy/IStreamHandler.cs
+      Tests limits, cap, cancel.
+  2.6 Server connection routes stream frames                           [todo]
+      Open a stream (head, body chunks, end), route 143/23/24/26 to the
+      table, send Cancel.
+      Edit  HS/Router/Connection.cs [care]
+      Needs 2.1, 2.3, 2.4
+  2.7 Agent connection routes stream frames                            [todo]
+      Route 142/21/22/25 to the table; a completed body goes to an
+      IStreamHandler; responses go back through the writer.
+      Edit  HCl/Router/Connection.cs [care]
+      Needs 2.1, 2.3, 2.5
+      Tests (with 2.6) an echo handler: 200 concurrent streams of random
+      sizes arrive complete and in order.
+  2.8 Slow client drop and cancel grace                                [todo]
+      Overflow -> Cancel + close client + Warning; CancelGrace; connection
+      loss fails all streams.
+      Edit  HS/Tunnel/ServerStreamTable.cs (own new code), HS/Router/Connection.cs [care]
+      Tests stalled consumer dropped without delaying others; 32 MiB upload
+      delays token frames by at most one chunk (phase 2 acceptance).
+
+20.5 Phase 3 - Agent proxy and stats
+  Goal: the agent turns a stream into an HTTP call to the right instance and
+  reports the outcome.
+
+  3.1 Fake llama, part 2 (tests only)                                  [todo]
+      /v1/chat/completions streaming (SSE, pings, [DONE], timings and usage
+      in the last event) and non-streaming; scripted errors; records aborts.
+      Edit  HT/Fakes/FakeLlama.cs (own test code)
+  3.2 Header filter (pure)                                             [todo]
+      Request and response rules of 8.4.
+      New   HCl/Proxy/HeaderFilter.cs
+      Tests every dropped and kept header.
+  3.3 Llama HTTP client                                                [todo]
+      HttpClient with ResponseHeadersRead; returns status, headers and the
+      body as chunks as they arrive; aborts on cancellation.
+      New   HCl/Proxy/LlamaClient.cs
+      Needs 3.1, 3.2
+      Tests incremental chunks, abort reaches the fake, connect refused.
+  3.4 Stats extractor (pure)                                           [todo]
+      Reads timings and usage from the final SSE event or the JSON body
+      without parsing every event (scans for the last data line).
+      New   HCl/Proxy/StatsExtractor.cs, HC/Protocol/Messages/ResponseStats.cs (144)
+      Edit  HC/Protocol/MessageType.cs
+      Tests OpenAI and Anthropic stream tails, non-stream bodies, missing
+      fields.
+  3.5 Proxy handler                                                    [todo]
+      IStreamHandler: instance by handle, LlamaClient call, ResponseHead,
+      ResponseBody frames, own TTFB and total time, ResponseStats,
+      ResponseEnd or StreamError; Cancel aborts.
+      New   HCl/Proxy/ProxyHandler.cs
+      Needs 2.7, 3.3, 3.4
+      Tests with a fake server connection and the fake llama.
+  3.6 Agent wiring and drain with streams                              [todo]
+      ProxyHandler replaces the echo handler; drain waits for running
+      streams up to Agent:DrainTimeout; Llama:BaseUrl removed (approval).
+      Edit  HCl/Router/Agent.cs, HCl/ClientConfig.cs
+      Tests drain finishes running streams; phase 3 acceptance.
+
+20.6 Phase 4 - OpenAI Chat Completions end to end
+  Goal: an OpenAI client can chat through Heico.
+
+  4.1 API host                                                         [todo]
+      Kestrel plain HTTP on Api:Address/Port, /health, Api settings, body
+      size limit, Kestrel limits.
+      New   HS/Api/ApiHost.cs
+      Edit  HS/Program.cs, HS/ServerConfig.cs
+  4.2 Request envelope, OpenAI parser (pure)                           [todo]
+      model, stream, max tokens, n, images flag, raw body; one pass with
+      Utf8JsonReader; chain hashing comes in 7.3.
+      New   HS/Api/RequestEnvelope.cs, HS/Api/OpenAiRequestParser.cs
+      Tests valid, invalid, unknown fields kept, images detected.
+  4.3 Model rewrite (pure)                                             [todo]
+      New   HS/Api/ModelRewriter.cs
+      Tests only "model" changes, every other byte equal in meaning.
+  4.4 OpenAI error writer (pure)                                       [todo]
+      New   HS/Api/OpenAiErrors.cs
+      Tests the OpenAI column of 8.7.
+  4.5 Slot accounting (pure)                                           [todo]
+      In-flight per target and per machine; n slots for n > 1.
+      New   HS/Routing/Occupancy.cs
+      Tests acquire, release, machine totals.
+  4.6 Queue and simple dispatcher (pure)                               [todo]
+      Per-model queue, deadlines, max size, late binding, policy "least busy
+      target with a free slot", wake-up events, injected clock.
+      New   HS/Routing/ModelQueue.cs, HS/Routing/Dispatcher.cs, HS/Routing/IRoutingPolicy.cs
+      Tests ordering, expiry, full queue, wake-ups, no dispatch without a
+      free slot.
+  4.7 Chat endpoint                                                    [todo]
+      parse -> resolve -> enqueue -> dispatch -> open stream -> relay head
+      and body with flush -> complete; client abort -> Cancel.
+      New   HS/Api/ChatCompletionsEndpoint.cs, HS/Api/StreamRelay.cs
+      Edit  HS/Api/ApiHost.cs (own code)
+      Needs 2.8, 3.6, 4.1-4.6
+      Tests e2e streaming and non-streaming, unknown model 404, abort.
+  4.8 Early headers and keep-alives                                    [todo]
+      New   HS/Api/QueuedStreamKeepAlive.cs
+      Tests headers after the delay, keep-alive cadence, later failure as
+      in-stream error.
+  4.9 GET /v1/models                                                   [todo]
+      New   HS/Api/ModelsEndpoint.cs
+      Tests OpenAI shape, aliases, hidden models.
+  4.10 Admission check                                                 [todo]
+      Estimated tokens (prior chars per token) + output vs per-slot n_ctx.
+      New   HS/Api/Admission.cs
+      Tests too-long rejected with context_length_exceeded.
+  4.11 Retries before first byte and circuit breaker                   [todo]
+      New   HS/Routing/CircuitBreaker.cs
+      Edit  HS/Routing/Dispatcher.cs (own code)
+      Tests agent lost before head -> retried elsewhere; breaker opens and
+      closes.
+  4.12 Mid-stream failure (F4)                                         [todo]
+      Tests agent lost after head -> in-stream error and close; 502 before
+      head when retries are exhausted. Owner's manual check with a real
+      llama-server and the OpenAI SDK (phase 4 acceptance).
+
+20.7 Phase 5 - Anthropic Messages
+  Goal: Anthropic SDKs and Claude Code work through Heico.
+
+  5.1 Anthropic parser (pure)                                          [todo]
+      New   HS/Api/AnthropicRequestParser.cs
+      Tests system as string or blocks, tools, metadata.user_id, images.
+  5.2 Messages endpoint                                                [todo]
+      /v1/messages (+?beta=true), HEAD /api/hello, request-id header.
+      New   HS/Api/MessagesEndpoint.cs
+      Tests e2e streaming and non-streaming with the fake (extend the fake
+      with /v1/messages first, in this step).
+  5.3 Anthropic errors (F1) and context wording (F2)                   [todo]
+      New   HS/Api/AnthropicErrors.cs
+      Tests Heico errors, reshaped llama errors, "prompt is too long".
+  5.4 Anthropic stream ending (F3) and ping keep-alives                [todo]
+      Tests cut stream ends with event: error; queued keep-alive is
+      event: ping.
+  5.5 count_tokens                                                     [todo]
+      New   HS/Api/CountTokensEndpoint.cs
+      Tests routed without a slot; estimate when no target.
+  5.6 Session hints (pure)                                             [todo]
+      Claude Code headers, prompt_cache_key, user, metadata.user_id into the
+      envelope (used in 7.9).
+      Edit  HS/Api/RequestEnvelope.cs and parsers (own code)
+      Tests every hint source. Owner runs Claude Code through aliases (phase
+      5 acceptance).
+
+20.8 Phase 6 - Statistics and performance estimation
+  Goal: measured speed of every target at every occupancy, and cache hit
+  scores.
+
+  6.1 Fake llama, part 3 (tests only)                                  [todo]
+      Prefill and decode speeds, virtual shared GPU slow-down, llama's real
+      cache algorithm (6.3) producing cache_n and timings.
+      Tests of the fake itself against the rules in 6.3.
+  6.2 Completion records and request log line                          [todo]
+      ResponseStats joined with the server's own timings; one Debug line per
+      request.
+      New   HS/Routing/CompletionRecord.cs
+      Edit  HS/Api/StreamRelay.cs (own code)
+  6.3 Occupancy statistics (pure)                                      [todo]
+      EWMA tables per target by (k, K) buckets for prefill and decode TPS.
+      New   HS/Routing/SpeedTable.cs
+      Tests bucketing, EWMA, priors.
+  6.4 Speed model fitting (pure)                                       [todo]
+      P0, D0 and slow-down factors by least squares every RefitInterval.
+      New   HS/Routing/SpeedModel.cs
+      Tests synthetic data with known factors converges within tolerance.
+  6.5 Other estimators (pure)                                          [todo]
+      Output length per model and class, restore cost, RTT, chars per
+      token.
+      New   HS/Routing/Estimators.cs
+  6.6 Cache hit score (pure)                                           [todo]
+      HitRatio per target (PredictionErr follows in 7.6).
+      New   HS/Routing/CacheScore.cs
+  6.7 Statistics wiring and state endpoint                             [todo]
+      Statistics service fed by completions; /state shows speeds, factors,
+      hit ratio, tokens per second per agent per model; ReconnectGrace for
+      instance keys.
+      New   HS/Routing/Statistics.cs
+      Edit  HS/State/StateView.cs (own code), HS/Catalog/AgentInstances.cs (own code)
+      Tests phase 6 acceptance with fakes of known speeds.
+  6.8 Foreign load detection                                           [todo]
+      LoadSample vs own occupancy; Warning on persistent difference.
+
+20.9 Phase 7 - KV-cache-aware routing
+  Goal: the cost-based router of section 11 replaces the simple policy.
+
+  7.1 Chain hasher for OpenAI (pure)                                   [todo]
+      Blocks B0, B1, B2.., splitting, seeded XxHash3.
+      New   HS/Routing/ChainHasher.cs, HS/Routing/Chain.cs
+      Edit  HS/Heico.Server.csproj (System.IO.Hashing)
+      Tests equal prefixes equal hashes, any change diverges from that block.
+  7.2 Anthropic blocks and normalizations N1-N3 (pure)                 [todo]
+      Edit  HS/Routing/ChainHasher.cs (own code)
+  7.3 Chains computed while parsing                                    [todo]
+      Edit  HS/Api/OpenAiRequestParser.cs, AnthropicRequestParser.cs (own code)
+      Tests chain equals 7.1/7.2 results; single pass.
+  7.4 Prefix index (pure)                                              [todo]
+      Nodes, residency, TokensProcessed clock, decay, memory bound.
+      New   HS/Routing/PrefixIndex.cs, HS/Routing/PrefixNode.cs
+  7.5 Lease and keep rules (pure, if Q-20 approved)                    [todo]
+  7.6 Feedback corrections (pure)                                      [todo]
+      Confirm or drop residency, adjust C_t, PredictionErr, confidence.
+      Edit  HS/Routing/PrefixIndex.cs, CacheScore.cs (own code)
+  7.7 Cost function (pure)                                             [todo]
+      New   HS/Routing/CostModel.cs
+      Tests table-driven, each term on its own.
+  7.8 Cost-based policy (pure)                                         [todo]
+      Dispatch / reserve / wait, anti-herding, window and bypass.
+      New   HS/Routing/CostPolicy.cs
+      Edit  HS/Routing/Dispatcher.cs (own code, reservations)
+  7.9 Session hint bonus and compaction (pure)                         [todo]
+  7.10 Routing wiring and decision log                                 [todo]
+      CostPolicy replaces the simple policy; Debug decision lines; index
+      sizes in /state.
+  7.11 Routing behaviour scenarios                                     [todo]
+      The scenarios of 19.4 with fakes (phase 7 acceptance).
+
+20.10 Phase 8 - Hardening
+  8.1 Upstream timeouts (first byte, idle) on agent and server.        [todo]
+  8.2 Server drain on shutdown (Server:DrainTimeout).                  [todo]
+  8.3 JSON depth limit, startup Warning while auth is off.             [todo]
+  8.4 Suspicious prefix Warning (11.9).                                [todo]
+  8.5 Load-test harness and fixes (19.6).                              [todo]
+  8.6 Allocation and performance profiling pass.                       [todo]
+
+20.11 Phase 9+ - Future work in the order the owner chooses (section 21).
+
+
+================================================================================
+21. FUTURE WORK (DESIGNED, DEFERRED)
+================================================================================
+
+21.1 Client authentication and API keys (large design): key format and
+     storage (hashed), issuing and revoking, admin API, allowed models per
+     key, rate limits (requests, tokens, concurrency), usage records,
+     tenants; this brings persistent storage. OpenAI clients send
+     Authorization: Bearer; Anthropic clients send x-api-key or Bearer.
+21.2 OpenAI Responses API (stateful previous_response_id needs stored
+     history).
+21.3 Embeddings, rerank, legacy completions.
+21.4 Windows agents (WMI/CIM process listing).
+21.5 Model placement by demand and on-demand loading (router mode
+     /models/load and /models/unload; needs memory reports and model
+     distribution).
+21.6 Several server replicas: each agent connects to every replica and sends
+     reports and ResponseStats to all, so indexes converge without
+     replica-to-replica sync; slot ownership via leases granted by the
+     agent.
+21.7 Priority classes (12.6).
+21.8 Metrics exporter (Prometheus) and tracing (OpenTelemetry).
+21.9 Response "model" field rewriting to the requested alias (G-31): byte
+     replacement of "model":"<backend>" in relayed chunks, or JSON rewrite
+     for non-streaming only.
+21.10 A cache replica model: mirror llama's exact cache algorithm per
+     instance (stored sequences, move-on-load, eviction order) instead of
+     the age-based estimate, if PredictionErr stays high.
+21.11 Prefix warming: during idle time, prefill the hottest prefixes on
+     targets that do not hold them (needs stored prefix bodies).
+21.12 KV migration between machines (llama slot save/restore files), only on
+     fast links.
+21.13 Images and other media (hash by content digest, route to vision
+     targets).
+21.14 Several connections per agent, if measurements ever show head-of-line
+     blocking (G-28 says one for now).
+
+
+================================================================================
+22. OPEN QUESTIONS
+================================================================================
+
+22.1 Before phase 1
+  Q-18 A second agent connects with the same machine id and client id while
+       the first is still registered (half-open old connection, or a copied
+       client.id): replace the old one [PROPOSAL], or reject the new one?
+  Q-19 Sleeping instances (llama --sleep-idle-seconds): never route to them
+       [PROPOSAL, follows G-35], or allow waking when nothing else is free?
+  Q-20 Approve the lease and keep rules in 11.4 (they follow from llama's
+       one-copy behaviour)?
+  Q-21 Approve the new ErrorCode values for stream errors (13.1)?
+
+22.2 Before phase 4
+  Q-22 Should the API log the client IP from X-Forwarded-For when behind
+       your proxy (configurable trusted proxy)?
+  Q-23 Which pattern aliases should appear in /v1/models (9.4)?
+
+22.3 Later
+  Q-08 Response model field rewriting (21.9).
+  Q-17 Identity and API key model (21.1).
+  Q-24 Exact version match means stop-the-world upgrades for all agents.
+       Revisit when the fleet grows?
+
+
+================================================================================
+23. RISKS
+================================================================================
+
+  R-01 The age-based cache estimate is wrong for some workloads or models.
+       Mitigation: feedback corrections, confidence factor, state endpoint,
+       cache replica model as a fallback design (21.10).
+  R-02 One TCP connection per agent: packet loss stalls all its streams.
+       Mitigation: priority lanes, batched writes; more connections later.
+  R-03 Same model name, different files or settings (G-19). Mitigation:
+       Warnings, per-target context checks.
+  R-04 llama.cpp changes fast (fields, defaults, flags). Mitigation: tolerant
+       parsing (G-43), build info per instance, fake updated with llama.
+  R-05 Claude Code expects exact stream and error behaviour. Mitigation: F1-F3,
+       its gateway guide, owner's manual checks.
+  R-06 No client auth in v1. Mitigation: startup Warning, deployment behind a
+       private network or authenticating proxy.
+  R-07 One server is a single point of failure. Mitigation: fast restart,
+       agents reconnect; replicas designed (21.6).
+  R-08 Exact protocol version: every upgrade touches all machines at once.
+  R-09 Shared GPUs make speeds depend on neighbours. Mitigation: machine-level
+       factors in the statistics (11.6).
+  R-10 Default --cache-ram (8 GiB) holds about one long conversation per
+       instance, which limits cache hits whatever the router does.
+       Mitigation: operator guidance (10.6), C_t learning shows the real
+       capacity.
+  R-11 Without a simulator, tuning happens on live traffic. Mitigation:
+       routing behaviour tests (19.4), Debug decision logs, state endpoint.
+
+
+================================================================================
+24. REFERENCES
+================================================================================
+
+24.1 llama.cpp source map (checkout 6023692b1, 2026-11-05, ~/Projects/llama.cpp)
+  tools/server/server.cpp:126-129          -np auto = 4 slots, unified KV
+  tools/server/server.cpp:171-233          HTTP routes
+  tools/server/server-http.cpp:252-330     API key check, 503 while loading
+  tools/server/server-http.cpp:640-670     chunked streaming, X-Accel-Buffering
+  tools/server/server-context.cpp:811-840  /slots JSON (n_ctx, is_processing,
+                                           n_prompt_tokens, n_prompt_tokens_cache)
+  tools/server/server-context.cpp:848-866  slot copies only between parent and
+                                           child tasks
+  tools/server/server-context.cpp:1800-1905 slot choice (id_slot, LCP
+                                           similarity, LRU, RAM cache save/load)
+  tools/server/server-context.cpp:1666-1680 idle slots saved to RAM; cleared
+                                           with unified KV
+  tools/server/server-context.cpp:3082-3097 idle slots saved at each new task
+  tools/server/server-task.h:733           server_prompt_cache (--cache-ram)
+  tools/server/server-task.cpp:1838-1910   load: 25 % keep rule, entry erased
+                                           after load (move)
+  tools/server/server-task.cpp:1915-1945   eviction: oldest first by size and
+                                           token limits
+  tools/server/server-context.cpp:5340-5600 completion handler: SSE, pings,
+                                           [DONE], first error as HTTP error
+  tools/server/server-context.cpp:5310     errors in OpenAI shape
+  tools/server/server-context.cpp:5697     /props total_slots, model_alias,
+                                           is_sleeping
+  tools/server/server-common.cpp:142-159   timings fields
+  tools/server/server-task.cpp:362, 791    cached tokens in usage
+  tools/server/server-chat.cpp:327-360     billing header (cch) normalization
+  tools/server/server-chat.cpp:36          previous_response_id unsupported
+  tools/server/server-stream.cpp:622       X-Conversation-Id keeps generation
+  tools/server/server-queue.cpp:76         deferred tasks
+  tools/server/server-models.cpp:315-317   router children: host, port, alias
+  common/common.h:632                      default port 9931
+  tools/server/README.md                   flags, /slots, /metrics, router
+                                           mode, sleeping, API errors
+
+24.2 External documentation
+  Claude Code gateway compatibility (endpoints, headers, streaming,
+    attribution block, hint headers, model discovery):
+    https://code.claude.com/docs/en/llm-gateway-protocol.md
+  Anthropic streaming: https://platform.claude.com/docs/en/build-with-claude/streaming
+  Anthropic errors: https://platform.claude.com/docs/en/api/errors
+  Anthropic prompt caching: https://platform.claude.com/docs/en/build-with-claude/prompt-caching
+  OpenAI prompt caching: https://developers.openai.com/api/docs/guides/prompt-caching
+
+24.3 Prior art
+  SGLang router (approximate radix tree per worker, switches to shortest
+    queue under imbalance): https://docs.sglang.ai/advanced_features/router.html
+  llm-d (prefix-cache and queue scorers; precise mode with KV events):
+    https://llm-d.ai/docs/guides/precise-prefix-cache-aware
+  NVIDIA Dynamo KV router (cost = overlap-weighted prefill + decode blocks):
+    https://docs.nvidia.com/dynamo/latest/guides/kv_router_perf_tuning.html
+  Paddler (llama.cpp balancer with slot-aware agents):
+    https://github.com/intentee/paddler
+  What Heico adds for llama.cpp: per-request cache feedback (cache_n) to
+  learn each target's real cache capacity, speed statistics by own and
+  machine occupancy for shared GPUs, an explicit TTFT + harm + eviction
+  cost, and late binding through its own queue.
+
+================================================================================
+END
+================================================================================
